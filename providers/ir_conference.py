@@ -1,5 +1,6 @@
 import logging
 import time
+from itertools import product
 
 import requests
 from bs4 import BeautifulSoup
@@ -28,8 +29,8 @@ class IRConferenceProvider(DataProvider):
     這支查詢介面是「依公司代號 + 民國年」查歷年法說會列表(已開完的和已公告的
     未來場次都在同一份回應裡),不是「當天」資料,所以沒有比照大部分 provider
     做 date_str 過濾的概念——每次執行都整批 upsert,upsert 靠 pk 冪等不會重複
-    灌資料,新公告的場次下次執行就會出現在結果裡。只查當年度(依 date_str
-    換算的民國年),跨年度公告的場次要等年度切換後才查得到,是已知限制。
+    灌資料,新公告的場次下次執行就會出現在結果裡。Q4 起連次年度一起查——年底時
+    當年度場次多半已開完,隔年 1 月的場次卻已經公告,只查當年度會變成「沒有未來場次」。
 
     目前只用 TYPEK=sii(上市)查詢,觀察名單若有上櫃(otc)個股不會查到資料;
     ETF(如 0050)本身不開法說會,查詢結果本來就是空的,不是抓取失敗。
@@ -47,15 +48,16 @@ class IRConferenceProvider(DataProvider):
     }
 
     def fetch(self, date_str):
-        roc_year = str(int(date_str[:4]) - 1911)
+        roc_year = int(date_str[:4]) - 1911
+        years = [roc_year, roc_year + 1] if date_str[4:6] >= "10" else [roc_year]
         out = []
-        for sid, name in config.WATCHLIST.items():
+        for (sid, name), year in product(config.WATCHLIST.items(), years):
             try:
                 r = requests.post(
                     "https://mopsov.twse.com.tw/mops/web/ajax_t100sb02_1",
                     data={
                         "encodeURIComponent": "1", "step": "1", "firstin": "1",
-                        "off": "1", "TYPEK": "sii", "year": roc_year, "month": "",
+                        "off": "1", "TYPEK": "sii", "year": str(year), "month": "",
                         "co_id": sid,
                     },
                     headers=HEADERS, timeout=20,
@@ -63,11 +65,17 @@ class IRConferenceProvider(DataProvider):
                 r.encoding = "utf-8"
             except requests.RequestException as e:
                 log.warning(f"{name}({sid}) 法說會抓取失敗: {e}")
+                self.errors.append(f"{name}({sid}) {year}年 {type(e).__name__}")
                 time.sleep(config.SLEEP_SEC)
                 continue
 
             soup = BeautifulSoup(r.text, "html.parser")
-            for row in soup.select("table#myTable tr[data-type='body']"):
+            body_rows = soup.select("table#myTable tr[data-type='body']")
+            if not body_rows and "查無" not in r.text:
+                # 正常的空結果會明寫「查無資料」;都沒有代表被擋下或頁面改版,不是沒有場次
+                log.warning(f"{name}({sid}) {year}年 法說會回應無法辨識(HTTP {r.status_code})")
+                self.errors.append(f"{name}({sid}) {year}年 回應無法辨識")
+            for row in body_rows:
                 cells = row.find_all("td")
                 if len(cells) < 6:
                     continue

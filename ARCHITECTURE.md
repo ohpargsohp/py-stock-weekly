@@ -36,11 +36,13 @@
 
 各區塊自己標出落後的日期還不夠——AI 判讀方看到「兩個不同日期」不見得會意識到「這是過期資料,不能當今天的訊號解讀」。`data_quality.stale`(見 `_add_stale()`)把這件事量化:對 `market_vix`、`market_margin`、`foreign_futures_oi`,以及 watchlist 內層的 `sbl_balance`、`holder_distribution`,逐一拿它們自己的日期跟 `as_of` 比對,算出 `lag_days`(見下一點,用交易日曆算,不是日曆天數)、附上已知的落後原因(如 `"TAIFEX T+1 公布"`、`"TDCC 週更"`),同一個欄位只記一次。`stale` 陣列永遠存在(即使是空陣列),代表「這次有檢查過,沒有落後」,跟陣列裡沒有這個欄位是兩種不同的意思。
 
-落後超過 `MAX_DAILY_LAG`(5 個交易日)的每日資料源(`market_margin`、watchlist 內層 `margin_balance`/`sbl_balance`)不再只標 stale:數值直接輸出 `null`、不列入 `verified`,改在 `unavailable` 說明停在哪天——停更兩個月的融資餘額看起來跟真的一樣,只靠 stale 標註,讀取方漏看就會拿過期數字判讀。這幾支 TWSE API 約 21:00 後才公布、20:00 排程當天必定抓不到,所以 provider 設了 `catchup_days`(見 `core/base.py`),`main.py` 每次執行會往回補抓資料表裡缺的交易日,正常情況下只會落後 1 天。
+落後超過 `MAX_DAILY_LAG`(5 個交易日)的每日資料源(`market_margin`、watchlist 內層 `margin_balance`/`sbl_balance`)不再只標 stale:數值直接輸出 `null`、不列入 `verified`,改在 `unavailable` 說明停在哪天——停更兩個月的融資餘額看起來跟真的一樣,只靠 stale 標註,讀取方漏看就會拿過期數字判讀。這幾支 TWSE API 約 21:00 後才公布、20:00 排程當天必定抓不到,所以 provider 設了 `catchup_days`(見 `core/base.py`),`main.py` 每次執行會往回補抓資料表裡缺的交易日,正常情況下只會落後 1 天。停更超過 `catchup_days` 時會一路補到資料表最後一筆為止(由舊到新,上限 60 個交易日),長時間中斷後不會留下補不到的缺口。
+
+單一資料源 `fetch()` 丟出例外(例如 TWSE 逾時)時,`main.py` 只略過那一個資料源,其他照常執行並輸出報表;失敗原因會列進 `data_quality.unavailable`。結果不完整但沒有整個失敗的情況(例如 9 檔裡 1 檔查詢失敗),provider 可寫進 `self.errors`,處理方式相同。
 
 ### 4b. 落後天數的計算:交易日曆,不是日曆天數
 
-`core/calendar.py` 的 `trading_days_between(start, end)` 算「從 start(不含)到 end(含)之間有幾個交易日」,而不是單純日曆天數相減——週五的資料在週一被讀取時,`lag_days` 應該是 1(只隔了 1 個交易日),不是 3(週六日週一的日曆天數)。做法是逐一日曆日呼叫 `is_trading_day()` 累加,`is_trading_day()` 回傳 `None`(無法判斷)的日子保守地不計入,寧可低估落後天數也不要因為交易日曆本身不確定而誤判。同一支模組另外提供 `previous_trading_day(date_str)`,回傳前一個交易日(不是單純減一天),支援下面第 13 點的雙排程機制。
+`core/calendar.py` 的 `trading_days_between(start, end)` 算「從 start(不含)到 end(含)之間有幾個交易日」,而不是單純日曆天數相減——週五的資料在週一被讀取時,`lag_days` 應該是 1(只隔了 1 個交易日),不是 3(週六日週一的日曆天數)。做法是逐一日曆日呼叫 `is_trading_day()` 累加,`is_trading_day()` 回傳 `None`(無法判斷)的平日**視為交易日計入**,寧可高估落後天數。早期版本相反(不計入),結果 2026-11-12 起日曆失效時所有 `lag_days` 都變成 0,停更 20 幾個交易日的融資/借券仍列在 `verified`、`stale` 也是空的——日曆失效不能連帶讓過期檢查失效。同一支模組另外提供 `previous_trading_day(date_str)`,回傳前一個交易日(不是單純減一天),支援下面第 13 點的雙排程機制。
 
 ### 5. 籌碼訊號判斷
 
@@ -55,6 +57,10 @@
 
 `balance_sheet.py`(資產負債表)背後的端點屬於同一個 TWSE OpenAPI 家族,一樣沒有回溯查詢、永遠只回傳最新一期,但多加了一層判斷:依台灣財報法定申報截止日(Q1 5/15、H1(Q2) 8/14、Q3 11/14、年報(Q4) 次年 3/31)反推「今天理論上最新一期應該是哪一期」,先用獨立唯讀連線查資料庫是否已有觀察名單這一期的資料——有就直接回傳既有資料、不打 API,沒有才真的送出請求。這個推算是用截止日曆估計,不是 100% 精確(個別公司偶爾會延遲公告一兩天),但足以把「每天都打一次卻幾乎每次都拿到同一份資料」的浪費降到最低。
 
+**損益表是年初至今累計,不是單季**:`t187ap06_L_ci` 的 Q2~Q4 各欄位都是從 1 月累計到該季,`financial_income` 資料表照原樣存累計值(Excel 欄名標「累計」)。JSON 的 `watchlist[].gross_margin` 頂層則是單季值(`basis: "single_quarter"`),由 `core/analysis.py` 的 `single_quarter_income()` 用本期累計減前一季累計得出,累計值另放在 `ytd`(附 `period_range`,如 `2026Q1-Q3`)。資料庫缺前一季時單季輸出 `null`,不拿累計數字充當單季。單季 EPS 是相減的近似值,各期加權平均股數不同,可能與公司自結數有些微差異。
+
+`balance_sheet.py` 若 API 有回應卻解析不到任何觀察名單個股,會視為欄位改名並回報錯誤(TWSE 曾把「資產總額/權益總額」改成「資產總計/權益總計」,導致資料無聲停更);資產負債表過了下一期申報截止日仍未換期時,也會列入 `stale`。
+
 財報(綜合損益表、資產負債表)目前都只涵蓋一般業公司(觀察名單標的皆屬此類),金融、證券期貨、保險、金控業的財報格式不同,暫不支援。
 
 ### 7. PE 河流圖是自建的,不是抓來的
@@ -68,17 +74,19 @@ TWSE 沒有歷史 PE 河流圖或百分位 API,`core/analysis.py` 的 `pe_river(
 ### 9. 三個籌碼/總經資料源各自的怪癖
 
 - **`holder_distribution.py`(集保股權分散表)**:TDCC 的憑證鏈掛在 `TWCA Global Root CA` 下,Python 內建(certifi)信任庫嚴格驗證會因缺少 Subject Key Identifier 而丟出 `SSLCertVerificationError`——這條鏈其實是作業系統信任庫認可的合法憑證(curl 用系統原生驗證就不會出錯),所以這支 provider 改用 [`truststore`](https://pypi.org/project/truststore/) 套件讓 Python 改走作業系統信任庫驗證,而不是關掉驗證(`verify=False`)。另外這支 API 每週才更新一次(以週五庫存為基準),沒有日期參數,永遠拿「最新一週」的資料,處理方式比照 `foreign_futures_oi.py`(見上方原理第 4 點)。
-- **`ir_conference.py`(法說會日期)**:官方網域 `mops.twse.com.tw` 對雲端/機房 IP 常直接觸發 WAF 擋下(已實測驗證,回應「因為安全性考量」錯誤頁,無論帶什麼 Header 都一樣),改走鏡像網域 `mopsov.twse.com.tw` 可正常查詢到一致的資料。這支查詢是「依公司代號 + 民國年」查歷年法說會列表,不是「當天」資料;只查當年度,跨年度已公告的場次要等年度切換後才查得到;目前只用 `TYPEK=sii`(上市)查詢,觀察名單若有上櫃個股不會查到資料,ETF(如 0050)本身不開法說會、查無資料是正常現象不是抓取失敗。
+- **`ir_conference.py`(法說會日期)**:官方網域 `mops.twse.com.tw` 對雲端/機房 IP 常直接觸發 WAF 擋下(已實測驗證,回應「因為安全性考量」錯誤頁,無論帶什麼 Header 都一樣),改走鏡像網域 `mopsov.twse.com.tw` 可正常查詢到一致的資料。這支查詢是「依公司代號 + 民國年」查歷年法說會列表,不是「當天」資料;Q4 起會連次年度一起查,避免年底時漏掉隔年 1 月已公告的場次。JSON 的 `ir_conferences_upcoming` 一律存在,空陣列代表「查過了,目前沒有已公告的未來場次」;查詢有失敗時該欄位不列入 `verified`,原因寫在 `unavailable`;目前只用 `TYPEK=sii`(上市)查詢,觀察名單若有上櫃個股不會查到資料,ETF(如 0050)本身不開法說會、查無資料是正常現象不是抓取失敗。
 - **`market_vix.py`(VIX 恐慌指數)**:資料來自 FRED(聖路易 Fed)的 `VIXCLS` 序列,需自行到 [fredaccount.stlouisfed.org/apikeys](https://fredaccount.stlouisfed.org/apikeys) 免費申請 `FRED_API_KEY` 並寫入 `.env`,未設定則印警告並略過,不中斷主流程(做法比照寄信設定)。這是目前唯一用到的總經指標,主要用來支援「VIX>35 極端恐慌」這類條件單訊號。
 
 ### 10. 交易日曆:把「休市」跟「抓取失敗」分開
 
-早期版本沒有交易日曆,`market_closed` 只能含糊地列在 `data_quality.unavailable` 說明「當天沒資料可能是休市也可能是抓取失敗,無法區分」。現在 `core/calendar.py` 的 `is_trading_day(date_str)` 會先查 TWSE 官方休市日期公告(`/v1/holidaySchedule/holidaySchedule`),回傳三態:
+早期版本沒有交易日曆,`market_closed` 只能含糊地列在 `data_quality.unavailable` 說明「當天沒資料可能是休市也可能是抓取失敗,無法區分」。現在 `core/calendar.py` 的 `is_trading_day(date_str)` 會先查 TWSE 官方休市日期公告,回傳三態:
 
 - 週六、週日不用查 API 就直接判定為休市。
 - 平日先查臺北市天然災害停止上班公告(見下方),有確定停班就直接判定休市。
 - 否則對照 TWSE 公告的年度休市日清單(國定假日、補假、僅辦理結算交割等)。這份清單裡有兩種容易混淆的項目:「農曆春節前最後交易日」「XX 後開始交易日」只是提醒性質的標記,當天市場正常交易,不是休市日——判斷時會用 `Name` 是否含「交易日」三字排除掉這兩種,避免誤判。
-- 若年度休市日曆抓取失敗,或請求的日期超出「TWSE 目前已公告」的年度範圍(這支 API 沒有年度參數,通常只回傳當年度,約當年 Q4 起才會加上次年度),則回傳 `None` 代表「現在無法判斷」,呼叫端(`export_json.py`)會照實列在 `data_quality.unavailable`,不會亂猜。
+- 若年度休市日曆抓取失敗,或 TWSE 尚未公告該年度(次年度約 11 月中公告),則回傳 `None` 代表「現在無法判斷」,呼叫端(`export_json.py`)會照實列在 `data_quality.unavailable`,不會亂猜。
+
+日曆依年度查詢 `www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=YYYY0101`,OpenAPI 的 `/v1/holidaySchedule/holidaySchedule` 只當備援:後者沒有年度參數,次年度日曆一公告就整份換成次年度,當年度剩下的日子會全部變成無法判斷。
 
 `main.py` 執行時會先印出當天是否為休市日;`export_json.py` 則會在 JSON 頂層明確寫出 `market_closed: true/false`(可判斷時)。之所以選 TWSE 官方公告而不是第三方交易日曆套件(例如 `pandas_market_calendars`),是因為前者是這支程式其他 provider 本來就在用的同一個官方 API 家族,不用多引入 `pandas` 這類重量級相依套件,而且官方公告本身就是最新、最權威的來源。
 
@@ -140,7 +148,7 @@ main.py run()
 
 | Provider | 資料表 | 說明 | 來源 API |
 | --- | --- | --- | --- |
-| `market_index.py` | `market_index` | 大盤加權指數收盤/漲跌/成交量 | TWSE FMTQIK |
+| `market_index.py` | `market_index` | 大盤加權指數收盤/漲跌/成交金額;`volume_yi` 是 TWSE 總額,`volume_yi_core` 扣除零股(盤中+盤後)、盤後定價、鉅額(單一+組合),與媒體報導口徑相同,任一項抓不到時為 `null` | TWSE FMTQIK、TWTC7U、TWT53U、BFT41U、BFIAUU |
 | `market_inst.py` | `market_chip` | 大盤三大法人買賣超(含自營商自行買賣) | TWSE BFI82U |
 | `market_margin.py` | `market_margin` | 全市場融資融券餘額 | TWSE MI_MARGN |
 | `foreign_futures_oi.py` | `foreign_futures_oi` | 三大法人(外資及陸資/投信/自營商)期貨未平倉,可比對土洋對作(僅回傳最新交易日) | TAIFEX OpenAPI |
@@ -150,7 +158,7 @@ main.py run()
 | `stock_quote.py` | `stock_quote` | 觀察名單個股收盤價/本益比/股價淨值比 | TWSE BWIBBU_d |
 | `stock_price_action.py` | `stock_price_action` | 觀察名單個股開高低收、單日漲跌點數/幅度、成交量/成交金額 | TWSE MI_INDEX(type=ALLBUT0999) |
 | `monthly_revenue.py` | `monthly_revenue` | 觀察名單個股月營收、YoY/MoM 增減幅、產業別 | TWSE OpenAPI t187ap05_L |
-| `financial_income.py` | `financial_income` | 觀察名單個股(一般業)毛利率/營益率/淨利率/EPS | TWSE OpenAPI t187ap06_L_ci |
+| `financial_income.py` | `financial_income` | 觀察名單個股(一般業)毛利率/營益率/淨利率/EPS(年初至該季累計) | TWSE OpenAPI t187ap06_L_ci |
 | `balance_sheet.py` | `balance_sheet` | 觀察名單個股(一般業)資產/負債/權益總額、負債比率、每股參考淨值 | TWSE OpenAPI t187ap07_L_ci |
 | `holder_distribution.py` | `holder_distribution` | 觀察名單個股集保股權分散表:千張大戶(持股≥1,000張)人數/佔集保庫存比例,週更 | TDCC OpenData(id=1-5) |
 | `market_vix.py` | `market_vix` | VIX 恐慌指數,用於總經條件單(如 VIX>35 極端恐慌);需自行申請 `FRED_API_KEY` | FRED(St. Louis Fed)VIXCLS |
@@ -187,6 +195,7 @@ providers/            各資料源實作,每個檔案對應一個 DataProvider �
 scripts/
   backfill_pe_history.py       一次性回補觀察名單個股歷史 PE,加速 PE 河流圖累積樣本
   backfill_revenue_history.py  一次性回補觀察名單個股歷史月營收(見原理第 14 點),加速 YoY streak 累積樣本
+  backfill_volume_core.py      一次性重算歷史 volume_yi_core(v1.2.0 修正口徑後,舊資料用)
   run_morning.py               早盤定稿排程(見原理第 12 點):算出前一交易日,重跑該日 JSON 讓 revision 變成 final
 run_daily.bat / run_morning.bat  Windows 工作排程器進入點(晚間 20:00 / 早盤 08:30,見原理第 12 點)
 ```

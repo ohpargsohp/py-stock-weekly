@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 import time
@@ -19,25 +20,44 @@ from core.registry import load_providers
 from core.report import export_excel
 from core.storage import Storage
 
+log = logging.getLogger(__name__)
+
 
 def _with_date(path, date_str):
     root, ext = os.path.splitext(path)
     return f"{root}_{date_str}{ext}"
 
 
-def catchup(store, p, date_str, days):
-    """往回檢查 date_str 之前 days 個交易日,p 的資料表裡缺哪天就補抓哪天
-    (見 core/base.py catchup_days)。交易日曆無法判斷時直接停止,不亂猜日期。"""
-    filled = []
+MAX_CATCHUP_DAYS = 60  # 單次補抓最多往回幾個交易日,避免久未執行時一次打太多 API
+
+
+def missing_days(store, p, date_str, days):
+    """列出 p 的資料表在 date_str 之前缺的交易日(由舊到新)。至少檢查前 days 個交易日;
+    資料表最後一筆比這更舊(停更超過窗口)時,繼續往回找到最後一筆為止,上限 MAX_CATCHUP_DAYS。
+    由舊到新補,中途失敗時下次才能從斷點接續,不會留下補不到的缺口。"""
+    latest = store.conn.execute(
+        f"SELECT MAX(trade_date) FROM {p.name} WHERE trade_date < ?", (date_str,)
+    ).fetchone()[0]
+    missing = []
     d = date_str
-    for _ in range(days):
+    for i in range(MAX_CATCHUP_DAYS):
         d = previous_trading_day(d)
         if d is None:
+            print(f"⚠️ {p.name}: 交易日曆無法判斷,補抓檢查提前停止")
             break
-        if store.conn.execute(
+        if i >= days and (latest is None or d <= latest):
+            break
+        if not store.conn.execute(
             f"SELECT 1 FROM {p.name} WHERE trade_date = ? LIMIT 1", (d,)
         ).fetchone():
-            continue
+            missing.append(d)
+    return missing[::-1]
+
+
+def catchup(store, p, date_str, days):
+    """補抓 missing_days() 列出的日期(見 core/base.py catchup_days)。"""
+    filled = []
+    for d in missing_days(store, p, date_str, days):
         rows = p.fetch(d)
         store.upsert(p, rows)
         if rows:
@@ -59,15 +79,25 @@ def run(date_str=None):
 
     store = Storage(config.DB_PATH)
 
+    # 單一資料源失敗(例如 TWSE 逾時)不中斷其他資料源與報表輸出,
+    # 失敗原因收集起來寫進 JSON 的 data_quality.unavailable。
+    fetch_errors = {}
     for p in load_providers():
         store.ensure_table(p)
-        rows = p.fetch(date_str)
-        store.upsert(p, rows)
-        msg = p.describe(rows)
-        print(msg if msg else f"✅ {p.name}: {len(rows)} 筆")
-        time.sleep(config.SLEEP_SEC)
-        if p.catchup_days:
-            catchup(store, p, date_str, p.catchup_days)
+        try:
+            rows = p.fetch(date_str)
+            store.upsert(p, rows)
+            msg = p.describe(rows)
+            print(msg if msg else f"✅ {p.name}: {len(rows)} 筆")
+            time.sleep(config.SLEEP_SEC)
+            if p.catchup_days:
+                catchup(store, p, date_str, p.catchup_days)
+        except Exception as e:
+            log.exception(f"{p.name} 抓取失敗")
+            print(f"❌ {p.name}: 抓取失敗({type(e).__name__}),略過並繼續其他資料源")
+            p.errors.append(type(e).__name__)
+        if p.errors:
+            fetch_errors[p.name] = p.errors
 
     streak = dealer_streak(store.conn, 6)
     if streak:
@@ -120,7 +150,7 @@ def run(date_str=None):
     print(f"📊 報表已輸出: {excel_path}")
 
     json_path = _with_date(config.JSON_PATH, date_str)
-    export_weekly_scan(config.DB_PATH, json_path, date_str)
+    export_weekly_scan(config.DB_PATH, json_path, date_str, fetch_errors)
     print(f"🧾 判讀用 JSON 已輸出: {json_path}")
 
     try:

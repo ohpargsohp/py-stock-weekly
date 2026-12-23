@@ -28,7 +28,8 @@ def _roc_date_to_ymd(roc_date):
 class FinancialIncomeProvider(DataProvider):
     """上市公司綜合損益表-一般業(t187ap06_L_ci),僅取 config.WATCHLIST 內的公司。
     毛利率/營益率/淨利率由這支 provider 自行計算(TWSE 只給營收/成本/毛利等原始金額,
-    不會直接給比率)。金融、證券、保險等特殊產業有各自的損益表格式,目前不支援,
+    不會直接給比率)。注意這份報表是「年初至該季累計」,不是單季:period='2026Q3' 的各欄位
+    都是前三季合計,單季數字由 core/analysis.py single_quarter_income() 相減得出。金融、證券、保險等特殊產業有各自的損益表格式,目前不支援,
     觀察名單目前全是一般業公司故暫不處理。"""
 
     name = "financial_income"
@@ -105,8 +106,8 @@ class FinancialIncomeProvider(DataProvider):
         if not rows:
             return None
         return "\n".join(
-            f"   {r['stock_name']}({r['stock_id']}) {r['period']} 毛利率 "
+            f"   {r['stock_name']}({r['stock_id']}) {r['period']} 累計毛利率 "
             f"{r['gross_margin']:.1f}%" if r["gross_margin"] is not None else
-            f"   {r['stock_name']}({r['stock_id']}) {r['period']} 毛利率 —"
+            f"   {r['stock_name']}({r['stock_id']}) {r['period']} 累計毛利率 —"
             for r in rows
         )

@@ -20,6 +20,11 @@ def _to_num_or_none(s):
     return float(s)
 
 
+def _first(row, *keys):
+    """TWSE 改過欄位名稱(『資產總額』→『資產總計』),依序取第一個存在的欄位。"""
+    return next((row[k] for k in keys if k in row), None)
+
+
 def _roc_date_to_ymd(roc_date):
     """'1150719' -> '20260719'"""
     if not roc_date or len(roc_date) < 6:
@@ -105,12 +110,12 @@ class BalanceSheetProvider(DataProvider):
                 continue
             fiscal_year_roc = row.get("年度", "").strip()
             fiscal_quarter = row.get("季別", "").strip()
-            total_assets = _to_num_or_none(row.get("資產總額"))
+            total_assets = _to_num_or_none(_first(row, "資產總計", "資產總額"))
             if not fiscal_year_roc or total_assets is None:
                 continue
 
             fiscal_year = str(int(fiscal_year_roc) + 1911)
-            total_liabilities = _to_num_or_none(row.get("負債總額"))
+            total_liabilities = _to_num_or_none(_first(row, "負債總計", "負債總額"))
 
             out.append({
                 "period": f"{fiscal_year}Q{fiscal_quarter}",
@@ -122,12 +127,15 @@ class BalanceSheetProvider(DataProvider):
                 "total_assets": total_assets,
                 "current_liabilities": _to_num_or_none(row.get("流動負債")),
                 "total_liabilities": total_liabilities,
-                "total_equity": _to_num_or_none(row.get("權益總額")),
+                "total_equity": _to_num_or_none(_first(row, "權益總計", "權益總額")),
                 "debt_ratio": round(total_liabilities / total_assets * 100, 2)
                     if total_liabilities is not None and total_assets else None,
                 "book_value_per_share": _to_num_or_none(row.get("每股參考淨值")),
                 "report_date": _roc_date_to_ymd(row.get("出表日期", "")),
             })
+        if not out:
+            log.warning("資產負債表 API 有回應但解析不到任何觀察名單個股,可能是欄位又改名了")
+            self.errors.append("解析不到任何觀察名單個股")
         return out
 
     def describe(self, rows):

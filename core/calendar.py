@@ -8,7 +8,7 @@ import requests
 log = logging.getLogger(__name__)
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
-_holidays = None           # None = 尚未載入;載入失敗或本身無資料時是空 set(而非 None)
+_holidays = {}             # {年度: 休市日 set};該年度查不到時是空 set
 _typhoon_closures = None   # None = 尚未載入;內容是「臺北市已確定停止上班」的日期(YYYYMMDD)set
 
 # 行政院人事行政總處「天然災害停止上班及上課情形」CAP 告警 Atom feed(AlertType=33 為停班停課類別)
@@ -26,35 +26,53 @@ def _roc_to_ymd(roc_date):
     return f"{int(roc_date[:-4]) + 1911:04d}{roc_date[-4:-2]}{roc_date[-2:]}"
 
 
-def _load_holidays():
-    """抓 TWSE 官方休市日期公告,只做一次(結果快取在模組層級的 _holidays,
-    同一次執行(單一 python main.py 進程)裡重複呼叫 is_trading_day() 不會重複打 API)。"""
-    global _holidays
-    if _holidays is not None:
-        return _holidays
+def _fetch_holidays_rwd(year):
+    """主要來源:證交所網站的休市日期查詢,可用 date 參數指定年度。
+    查詢尚未公告的年度時會回 stat=OK 但 data 是空的。"""
+    r = requests.get(
+        f"https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?response=json&date={year}0101",
+        headers=HEADERS, timeout=20,
+    )
+    j = r.json()
+    if j.get("stat") != "OK" and j.get("stat") != "ok":
+        return []
+    return [(row[0].replace("-", ""), row[1]) for row in j.get("data") or []]
 
-    _holidays = set()
-    try:
-        r = requests.get(
-            "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
-            headers=HEADERS, timeout=20,
-        )
-        data = r.json()
-    except (requests.RequestException, ValueError) as e:
-        log.warning(f"交易日曆抓取失敗,本次執行無法判斷休市: {e}")
-        return _holidays
 
-    for row in data:
+def _fetch_holidays_openapi(year):
+    """備援來源:OpenAPI 沒有年度參數,只回傳「最新公告」的那一個年度——次年度日曆
+    一公告(約 11 月中)就整份換成次年度,當年度剩下的日子全部查不到,所以不能當主要來源。"""
+    r = requests.get(
+        "https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",
+        headers=HEADERS, timeout=20,
+    )
+    return [(_roc_to_ymd(row["Date"]), row.get("Name", "")) for row in r.json()]
+
+
+def _load_holidays(year):
+    """取得指定年度(西元 'YYYY')的 TWSE 官方休市日 set;兩個來源都沒有該年度時回空 set。
+    結果依年度快取在模組層級,同一次執行裡重複呼叫 is_trading_day() 不會重複打 API。"""
+    if year in _holidays:
+        return _holidays[year]
+
+    days = set()
+    for fetch in (_fetch_holidays_rwd, _fetch_holidays_openapi):
+        try:
+            rows = fetch(year)
+        except (requests.RequestException, ValueError, KeyError, IndexError, AttributeError) as e:
+            log.warning(f"{year} 年交易日曆抓取失敗({fetch.__name__}): {e}")
+            continue
         # 這份清單裡混了兩種性質不同的項目:「農曆春節前最後交易日」「XX後開始交易日」
         # 只是提醒性質的交易日標記(市場當天正常交易),不是休市日;其餘(國定假日、
-        # 補假、「僅辦理結算交割作業」等)才是真正不交易的日子。用 Name 是否含
+        # 補假、「僅辦理結算交割作業」等)才是真正不交易的日子。用名稱是否含
         # 「交易日」三字排除前者,避免把正常交易日誤判成休市。
-        if "交易日" in row.get("Name", ""):
-            continue
-        ymd = _roc_to_ymd(row["Date"])
-        if ymd:
-            _holidays.add(ymd)
-    return _holidays
+        days = {ymd for ymd, name in rows if ymd.startswith(year) and "交易日" not in name}
+        if days:
+            break
+    if not days:
+        log.warning(f"查不到 {year} 年的 TWSE 休市日曆,該年度平日無法判斷是否為交易日")
+    _holidays[year] = days
+    return days
 
 
 def _load_typhoon_closures():
@@ -110,9 +128,8 @@ def is_trading_day(date_str):
     - True:交易日
     - False:週末、TWSE 官方公告的休市日(含國定假日、補假、僅辦理結算交割),
       或臺北市政府已確定公告天然災害停止上班(見 _load_typhoon_closures)
-    - None:年度例行休市日曆本身無法涵蓋這個年度(這支 TWSE API 沒有年度參數,
-      只回傳「目前已公告」的年度,通常是當年度,約當年 Q4 起才會加上次年度),
-      或抓取失敗——這兩種情況都代表「現在不知道」,不是「有交易」也不是「休市」。
+    - None:TWSE 尚未公告該年度的休市日曆(次年度約 11 月中公告),
+      或兩個來源都抓取失敗——這兩種情況都代表「現在不知道」,不是「有交易」也不是「休市」。
 
     天然災害停班的判斷只會把 True 改判成 False,不會影響 None 的判定——就算
     停班公告 feed 本身抓取失敗,也只是「這次沒查到停班」,不會連累原本靠年度
@@ -125,12 +142,8 @@ def is_trading_day(date_str):
     if date_str in _load_typhoon_closures():
         return False
 
-    holidays = _load_holidays()
+    holidays = _load_holidays(date_str[:4])
     if not holidays:
-        return None
-
-    covered_years = {h[:4] for h in holidays}
-    if date_str[:4] not in covered_years:
         return None
 
     return date_str not in holidays
@@ -140,8 +153,9 @@ def trading_days_between(start_str, end_str):
     """算 start_str(不含)到 end_str(含)之間有幾個交易日,用交易日曆而非日曆日——
     週五的資料在週一被讀取時 lag_days 應該是 1,不是實際經過的 3 個日曆天。
 
-    is_trading_day() 回傳 None(無法判斷,如休市日曆抓取失敗或跨年度)的日子
-    保守地不計入 lag(寧可低估落後天數,也不要因為日曆本身不確定而誤判)。
+    is_trading_day() 回傳 None(無法判斷)的平日視為交易日計入:日曆失效時寧可高估
+    落後天數。若不計入,lag 會變成 0,過期資料反而被當成最新的列入 verified
+    (2026-11-12 起就這樣發生過,融資/借券停更 20 幾個交易日卻毫無標記)。
     end_str <= start_str 時視為沒有落後,回傳 0。
     """
     start = datetime.strptime(start_str, "%Y%m%d").date()
@@ -152,7 +166,7 @@ def trading_days_between(start_str, end_str):
     count = 0
     d = start + timedelta(days=1)
     while d <= end:
-        if is_trading_day(d.strftime("%Y%m%d")):
+        if is_trading_day(d.strftime("%Y%m%d")) is not False:
             count += 1
         d += timedelta(days=1)
     return count

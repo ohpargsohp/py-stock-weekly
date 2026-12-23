@@ -12,7 +12,13 @@ class DataProvider(ABC):
     # 前 N 個交易日,資料表裡缺哪天就補抓哪天。給「公布時間晚於排程時間」的資料源用
     # (例如 MI_MARGN/TWT93U 約 21:00 後才公布,20:00 排程當天必定抓不到),
     # 讓隔天的排程自動補上前一天,不必依賴人工深夜重跑。
+    # 停更超過 N 天時,會一路補到資料表裡最後一筆的日期為止(見 main.py missing_days)。
     catchup_days: int = 0
+
+    def __init__(self):
+        # 沒有讓 fetch() 整個失敗、但結果不完整的錯誤(例如 9 檔裡有 1 檔查詢失敗)。
+        # main.py 會連同 fetch() 丟出的例外一起寫進 JSON 的 data_quality.unavailable。
+        self.errors = []
 
     @abstractmethod
     def fetch(self, date_str: str) -> list:

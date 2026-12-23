@@ -48,6 +48,40 @@ def holder_pct_streak(conn, stock_id, weeks=6):
     return [(rows[i][0], round(rows[i][1] - rows[i + 1][1], 2)) for i in range(len(rows) - 1)]
 
 
+def single_quarter_income(conn, stock_id, period):
+    """個股單季損益(毛利率/營益率/淨利率/EPS)。TWSE t187ap06 是年初至該季累計,
+    Q2~Q4 要減掉同年度前一季的累計才是單季;Q1 累計就是單季。
+    資料庫缺前一季(例如中途才加入觀察名單)時回 None,不拿累計數字充當單季。
+    EPS 相減是近似值:各期加權平均股數不同,與公司自結的單季 EPS 可能有些微差異。"""
+    cols = ("revenue", "gross_profit", "operating_income", "net_income", "eps")
+
+    def cumulative(p):
+        return conn.execute(
+            f"SELECT {', '.join(cols)} FROM financial_income WHERE stock_id = ? AND period = ?",
+            (stock_id, p),
+        ).fetchone()
+
+    year, quarter = period[:4], int(period[5:])
+    cur = cumulative(period)
+    prev = cumulative(f"{year}Q{quarter - 1}") if quarter > 1 else (0,) * len(cols)
+    if not cur or not prev:
+        return None
+
+    revenue, gross, operating, net, eps = (
+        c - p if c is not None and p is not None else None for c, p in zip(cur, prev)
+    )
+
+    def pct(v):
+        return round(v / revenue * 100, 2) if v is not None and revenue else None
+
+    return {
+        "gross_margin_pct": pct(gross),
+        "operating_margin_pct": pct(operating),
+        "net_margin_pct": pct(net),
+        "eps": round(eps, 2) if eps is not None else None,
+    }
+
+
 def pe_river(conn, stock_id):
     """個股歷史 PE 統計(自建版河流圖):用這支程式每天累積的 stock_quote.pe
     算出目前 PE 落在歷史分布的第幾百分位、歷史最小/最大值。

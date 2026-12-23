@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from core.analysis import (
     dealer_streak, holder_history_count, holder_pct_streak, pe_river,
-    revenue_history_count, revenue_streak, stop_decline_streak,
+    revenue_history_count, revenue_streak, single_quarter_income, stop_decline_streak,
 )
 from core.calendar import is_trading_day, trading_days_between
 
@@ -93,7 +93,18 @@ def _dead_source(unavailable, field, label, data_date, lag):
     )
 
 
-def build_weekly_scan(db_path, date_str=None):
+def _check_quarter(stale, table, row, today_str, impact):
+    """財報/資產負債表:已過下一期法定申報截止日卻還停在舊一期時,列入 stale。"""
+    deadline = _next_rebase_deadline_ymd(row["period"])
+    if deadline and today_str > deadline:
+        _add_stale(
+            stale, f"{table}[{row['stock_id']}]", deadline, today_str,
+            f"{row['stock_name']} 最新一期仍是 {row['period']},已超過下一期"
+            f"法定申報截止日({_iso(deadline)})卻未換新一期,{impact}",
+        )
+
+
+def build_weekly_scan(db_path, date_str=None, fetch_errors=None):
     """把 SQLite 裡的資料組成給 AI 判讀用的正規化 JSON。
     只放實際有抓到的資料;抓不到的欄位(大盤指數、個股股價/PE、市場層級融資
     彙總)一律列在 data_quality.unavailable,不用假數字填充。
@@ -101,7 +112,11 @@ def build_weekly_scan(db_path, date_str=None):
     date_str 是這次 main.py 執行時實際要抓的日期(YYYYMMDD),用來判斷
     market_closed(見 core/calendar.py);未傳入時(例如直接呼叫這支函式測試)
     退回用 datetime.now() 當作判斷基準。
+
+    fetch_errors 是這次執行抓取失敗的資料源 {provider 名稱: [錯誤說明]},
+    照實列進 data_quality.unavailable。
     """
+    fetch_errors = fetch_errors or {}
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
 
@@ -115,6 +130,10 @@ def build_weekly_scan(db_path, date_str=None):
         "屬極小樣本,對照組不具統計意義,直接拿來判斷個股「相對同業低估/高估」會誤導;"
         "需要全市場同產業成分股 + 市值加權才有參考價值,目前沒有全市場 PE + 產業對照表資料源,故不提供",
     ]
+
+    for name, errors in fetch_errors.items():
+        unavailable.append(f"{name}——本次抓取失敗或不完整({'; '.join(errors)}),"
+                           "若仍有輸出數值則是先前存檔的資料,請核對該區塊自己的日期")
 
     anchor = conn.execute("SELECT MAX(trade_date) FROM market_chip").fetchone()[0] \
         if _table_exists(conn, "market_chip") else None
@@ -139,8 +158,9 @@ def build_weekly_scan(db_path, date_str=None):
     trading_day = is_trading_day(date_str or datetime.now(TW_TZ).strftime("%Y%m%d"))
     if trading_day is None:
         unavailable.append(
-            "market_closed 明確標記——TWSE 官方休市日曆本次無法取得,或不涵蓋這個年度"
-            "(該 API 只回傳目前已公告的年度),暫時無法判斷『當天沒有資料』是休市還是抓取失敗"
+            "market_closed 明確標記——TWSE 官方休市日曆本次無法取得,或該年度尚未公告,"
+            "暫時無法判斷『當天沒有資料』是休市還是抓取失敗;stale 的 lag_days 會把國定假日"
+            "也當成交易日計算,可能略為高估"
         )
     else:
         result["market_closed"] = not trading_day
@@ -161,7 +181,13 @@ def build_weekly_scan(db_path, date_str=None):
                 "volume_yi": r["volume_yi"],
                 "volume_yi_core": r["volume_yi_core"],
                 "unit_volume": "億元",
+                "volume_note": "volume_yi = TWSE 總額(含零股、盤後定價、鉅額);"
+                               "volume_yi_core = 扣除上述項目,與中央社等媒體報導口徑相同",
             }
+            if r["volume_yi_core"] is None:
+                unavailable.append("market_index.volume_yi_core(媒體口徑成交金額)——零股/盤後定價/鉅額"
+                                   "明細本次未能全部取得,不輸出口徑不完整的數字")
+            _add_stale(stale, "market_index", r["trade_date"], anchor, "TWSE 來源更新延遲")
             verified.append("market_index")
 
     # VIX 恐慌指數(FRED VIXCLS)——總經條件單訊號,如 VIX>35 極端恐慌
@@ -283,16 +309,18 @@ def build_weekly_scan(db_path, date_str=None):
         rows = conn.execute("""
             SELECT * FROM ir_conference WHERE conf_date >= ? ORDER BY conf_date
         """, (today_str,)).fetchall()
-        if rows:
-            result["ir_conferences_upcoming"] = [{
-                "stock_id": r["stock_id"],
-                "stock_name": r["stock_name"],
-                "source": "MOPS-t100sb02_1",
-                "conf_date": _iso(r["conf_date"]),
-                "conf_time": r["conf_time"],
-                "location": r["location"],
-                "summary": r["summary"],
-            } for r in rows]
+        # 一律輸出這個欄位:空陣列 = 查過了,目前沒有已公告的未來場次。
+        # 查詢有失敗時不列入 verified,空陣列不能解讀成「沒有場次」(見 unavailable)。
+        result["ir_conferences_upcoming"] = [{
+            "stock_id": r["stock_id"],
+            "stock_name": r["stock_name"],
+            "source": "MOPS-t100sb02_1",
+            "conf_date": _iso(r["conf_date"]),
+            "conf_time": r["conf_time"],
+            "location": r["location"],
+            "summary": r["summary"],
+        } for r in rows]
+        if "ir_conference" not in fetch_errors:
             verified.append("ir_conferences_upcoming")
 
     # watchlist:個股三大法人 + 融資融券 + 收盤價
@@ -536,13 +564,25 @@ def build_weekly_scan(db_path, date_str=None):
 
             fin = financial_by_id.get(r["stock_id"])
             if fin:
+                # 頂層數字是 period 那一季的單季值;TWSE 原始的年初至今累計值放 ytd,
+                # 不能掛在「2026Q3」底下讓人當成單季解讀。
+                single = single_quarter_income(conn, r["stock_id"], fin["period"])
+                year, quarter = fin["period"][:4], fin["period"][4:]
                 entry["gross_margin"] = {
                     "period": fin["period"],
                     "source": "TWSE-t187ap06_L_ci",
-                    "gross_margin_pct": fin["gross_margin"],
-                    "operating_margin_pct": fin["operating_margin"],
-                    "net_margin_pct": fin["net_margin"],
-                    "eps": fin["eps"],
+                    "basis": "single_quarter",
+                    **(single or dict.fromkeys(
+                        ("gross_margin_pct", "operating_margin_pct", "net_margin_pct", "eps"))),
+                    "note": "單季 = 本期累計 - 前一季累計;eps 為相減近似值" if single else
+                            "資料庫缺同年度前一季累計,無法推算單季,只提供 ytd 累計",
+                    "ytd": {
+                        "period_range": f"{year}Q1" if quarter == "Q1" else f"{year}Q1-{quarter}",
+                        "gross_margin_pct": fin["gross_margin"],
+                        "operating_margin_pct": fin["operating_margin"],
+                        "net_margin_pct": fin["net_margin"],
+                        "eps": fin["eps"],
+                    },
                 }
                 has_gross_margin = True
 
@@ -559,6 +599,7 @@ def build_weekly_scan(db_path, date_str=None):
                     "book_value_per_share": bs["book_value_per_share"],
                 }
                 has_balance_sheet = True
+                _check_quarter(stale, "balance_sheet", bs, today_str, "負債比率/每股淨值可能已過期")
 
             river = pe_river(conn, r["stock_id"])
             if river:
@@ -590,14 +631,8 @@ def build_weekly_scan(db_path, date_str=None):
                             "reason": "gross_margin.period 與 pe_river.latest_quarter_included "
                                       "本應同源卻不同,export_json.py 的計算邏輯有誤",
                         })
-                    deadline = _next_rebase_deadline_ymd(fin["period"])
-                    if deadline and today_str > deadline:
-                        _add_stale(
-                            stale, f"financial_income[{r['stock_id']}]", deadline, today_str,
-                            f"{r['stock_name']} 最新一期財報仍是 {fin['period']},已超過下一期"
-                            f"法定申報截止日({_iso(deadline)})卻未換新一期,"
-                            "gross_margin/pe_river 用的 trailing EPS 分母可能已過期",
-                        )
+                    _check_quarter(stale, "financial_income", fin, today_str,
+                                   "gross_margin/pe_river 用的 trailing EPS 分母可能已過期")
 
             watchlist.append(entry)
         if watchlist:
@@ -631,8 +666,8 @@ def build_weekly_scan(db_path, date_str=None):
     return result
 
 
-def export_weekly_scan(db_path, out_path, date_str=None):
-    data = build_weekly_scan(db_path, date_str)
+def export_weekly_scan(db_path, out_path, date_str=None, fetch_errors=None):
+    data = build_weekly_scan(db_path, date_str, fetch_errors)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     return out_path
