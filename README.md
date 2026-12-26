@@ -1,25 +1,70 @@
 # py-stock-weekly
 
-台股籌碼週期追蹤工具。每日自動抓取大盤與觀察名單個股的三大法人、融資融券、期貨未平倉、集保股權分散、法說會日期、VIX 恐慌指數等資料,存入 SQLite,並輸出 Excel 報表與給 AI 判讀用的正規化 JSON。
+**English** | [繁體中文](README.zh-TW.md)
 
-> 想了解內部設計原理、各資料源的細節限制,或想自己新增資料源,請見 [ARCHITECTURE.md](ARCHITECTURE.md)。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)
 
-## 功能
+A daily tracker for Taiwan stock market positioning data. It collects who is buying and selling (institutional investors, margin traders, short sellers, futures traders, large shareholders) for the whole market and for your own watchlist, stores the history in SQLite, and produces two reports:
 
-- 抓取大盤與觀察名單個股的三大法人、融資融券、借券賣出、期貨未平倉、價格結構等籌碼資料,以 SQLite 累積歷史(upsert,重複執行不會重複灌資料)
-- 交易日曆:依 TWSE 官方休市公告 + 臺北市颱風假公告,自動判斷當天是否為交易日
-- 月營收、財報(毛利率/營益率/EPS,單季與年初累計分開標示)、資產負債表等基本面資料
-- 大盤成交金額同時提供 TWSE 總額(`volume_yi`)與媒體報導口徑(`volume_yi_core`,扣除零股、盤後定價、鉅額)
-- 單一資料源抓取失敗不會中斷整次執行,失敗原因列在 `data_quality.unavailable`
-- 集保股權分散表(千張大戶佔比,週更)、VIX 恐慌指數、法說會日期等總經與事件資料
-- 自建訊號判斷:自營商連續買賣超、營收連續成長/衰退、PE 河流圖百分位、大戶佔比連續增減週數;歷史不足時明確輸出 `null` + 原因,不會把「資料不足」誤標成「有效訊號」
-- 資料品質標記:`data_quality.stale` 用交易日曆量化每個落後資料源(期貨 OI、VIX、集保週報、融資融券、借券賣出)的落後天數;`revision`(draft/final)標示這份 JSON 是晚間草稿還是早盤定稿
-- 失效資料源防護:每日資料源落後超過 5 個交易日時,數值直接輸出 `null`、從 `verified` 移到 `unavailable`,不會把停更好幾週的數字當成今天的資料
-- 自動補抓:融資融券(MI_MARGN)、借券賣出(TWT93U)約 21:00 後才公布,晚間排程當天抓不到時,下一次執行會自動往回補抓缺漏的交易日(平時檢查前 10 個交易日;停更更久時一路補到最後一筆,上限 60 個)
-- 止跌閘門:`price_action` 帶前一交易日的 `prev_close`/`prev_low`,並自動算出 `stop_decline`(收盤 > 前日收盤 且 盤中低 > 前日盤中低)與連續天數 `stop_decline_count`
-- 匯出 Excel 報表與給 AI 判讀用的正規化 JSON,並可設定自動寄信(失敗只印警告,不影響資料寫入)
+- an **Excel workbook** for people to read
+- a **normalized JSON file** for an AI model to interpret, with explicit data-quality labels
 
-## 安裝
+All market data comes from official public sources (TWSE, TAIFEX, TDCC, MOPS, FRED). No paid data feed is needed.
+
+> **Language note:** console messages, Excel headers, and the notes inside the JSON are in Traditional Chinese. JSON keys and database columns are in English.
+
+## Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Scheduling](#scheduling)
+- [Backfilling history](#backfilling-history)
+- [Output](#output)
+- [Data sources](#data-sources)
+- [Configuration](#configuration)
+- [Extending](#extending)
+- [Terminology](#terminology)
+- [Disclaimer](#disclaimer)
+- [License](#license)
+
+## Features
+
+**Data collection**
+
+- Institutional net buying/selling, margin and short balances, securities-lending short sales, futures open interest, daily prices, P/E and P/B
+- Monthly revenue, income statement, and balance sheet figures. Margins and EPS are given both for the single quarter and year to date
+- Weekly shareholder distribution (share held by holders of more than 1,000 lots), the VIX index, and investor conference dates
+- Market turnover in two versions: the TWSE total (`volume_yi`), and the figure the media usually quotes (`volume_yi_core`), which excludes odd-lot, after-hours fixed-price, and block trades
+
+**Reliability**
+
+- Safe to re-run: writes are upserts, so running the same day twice never creates duplicates
+- One failing source does not stop the run. The reason is recorded in `data_quality.unavailable`
+- Automatic catch-up: margin and securities-lending data are published after about 21:00 Taiwan time, so an evening run usually misses them. The next run looks back over the previous 10 trading days and fills any gap. After a longer outage it goes back to the last stored record, up to 60 trading days
+- Trading calendar built from the official TWSE holiday schedule plus Taipei City typhoon closures
+
+**Data quality comes first**
+
+- Missing data is reported as missing. It is never replaced with zero or an estimate
+- `data_quality.stale` lists how many *trading* days each late source is behind
+- When margin or securities-lending data falls more than 5 trading days behind, its values are withheld and the source is listed under `unavailable`, so old numbers cannot pass for current ones
+- `revision` marks each JSON file as `draft` (evening run) or `final` (re-run on a later day)
+
+**Built-in signals**
+
+- Consecutive days of proprietary-dealer net buying or selling
+- Consecutive months of year-over-year revenue growth or decline
+- Consecutive weeks of rising or falling large-holder share
+- P/E percentile within the history you have collected
+- Stop-decline check: today's close and intraday low are both above the previous trading day's
+
+The revenue and large-holder streaks return `null` with a reason until 6 periods of history exist. The P/E percentile carries a warning note until it has 60 daily samples.
+
+## Installation
+
+Requires **Python 3.10 or later**.
 
 ```bash
 git clone https://github.com/ohpargsohp/py-stock-weekly.git
@@ -32,18 +77,29 @@ source venv/bin/activate     # macOS / Linux
 pip install -r requirements.txt
 ```
 
-需求:Python 3.9 以上。需能連線到 `www.twse.com.tw`、`openapi.twse.com.tw`、`openapi.taifex.com.tw`、`opendata.tdcc.com.tw`、`mopsov.twse.com.tw`、`api.stlouisfed.org`、`alerts.ncdr.nat.gov.tw` 這些網域(公司網路/代理伺服器若有白名單限制請先確認)。
+### Create your watchlist (required)
 
-**（必要）建立觀察名單**:複製範本成 `watchlist.py`(已列入 `.gitignore`,不會進版控),沒有這個檔案 `main.py` 無法執行:
+`main.py` will not start without this file. It is git-ignored, so your list stays private.
 
 ```bash
-cp watchlist.example.py watchlist.py    # macOS / Linux
 copy watchlist.example.py watchlist.py  # Windows
+cp watchlist.example.py watchlist.py    # macOS / Linux
 ```
 
-再編輯 `watchlist.py` 填入自己想追蹤的股票代號,細節見下方「設定」一節。
+Then list the stocks you want to follow as `{ticker: name}`:
 
-**(選用)設定寄信與 VIX**:在專案根目錄建立 `.env`(已列入 `.gitignore`,不會進版控):
+```python
+WATCHLIST = {
+    "2330": "台積電",
+    "0050": "元大台灣50",
+}
+```
+
+Only stocks listed on the TWSE main board are fully supported. Financial statements cover general industries only, not banks, insurers, or securities firms. ETFs have no revenue, earnings, or investor conferences, so those fields stay empty.
+
+### Set up email and VIX (optional)
+
+Create a `.env` file in the project root. It is also git-ignored.
 
 ```env
 SENDER_EMAIL=you@gmail.com
@@ -52,125 +108,202 @@ EMAIL_TO=receiver@example.com
 FRED_API_KEY=your_fred_api_key
 ```
 
-`SENDER_APP_PASSWORD` 是 Gmail 的「應用程式密碼」,需先開啟兩步驟驗證後產生:[myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)。`FRED_API_KEY` 是 VIX 抓取需要的免費金鑰,註冊即可取得:[fredaccount.stlouisfed.org/apikeys](https://fredaccount.stlouisfed.org/apikeys)。四個變數任一未設定,對應功能會自動略過,不影響其他資料源。
+| Variable | Purpose |
+| --- | --- |
+| `SENDER_EMAIL`, `SENDER_APP_PASSWORD`, `EMAIL_TO` | Emails the reports through Gmail. All three are needed. Use a Gmail [app password](https://myaccount.google.com/apppasswords), which requires 2-Step Verification, not your login password |
+| `FRED_API_KEY` | Fetches the VIX. The key is [free](https://fredaccount.stlouisfed.org/apikeys) |
 
-## 使用
+If a value is missing, that feature is skipped and everything else still runs.
 
-### 基本執行
+### Network access
 
-```bash
-python main.py            # 抓今天
-python main.py 20260713   # 抓指定日期(格式 YYYYMMDD)
+If you are behind a corporate proxy or firewall, allow these hosts:
+
+```text
+www.twse.com.tw          openapi.twse.com.tw      mopsov.twse.com.tw
+openapi.taifex.com.tw    opendata.tdcc.com.tw     alerts.ncdr.nat.gov.tw
+api.stlouisfed.org       (VIX only)
+smtp.gmail.com:465       (email only)
 ```
 
-### 執行時會發生什麼
+## Usage
 
-1. 依 TWSE 官方休市公告判斷今天是否為交易日,印出提示
-2. 掃描 `providers/` 下所有資料源,逐一抓取當日資料並 upsert 進 `data/chip.db`,主控台印出每個 provider 的抓取結果;設有補抓窗口的資料源(融資融券、借券賣出)會順便補抓前幾個交易日缺的資料,補到時印出 `🔁` 提示
-3. 印出自營商近 6 日買賣方向,連續同向達 5 日以上會提示強烈訊號
-4. 若 VIX > 35 印出極端恐慌提示(需先設定 `FRED_API_KEY`)
-5. 印出觀察名單個股月營收 YoY 連續成長/衰退達 3 個月以上的提示
-6. 印出觀察名單個股 PE 落在自建歷史極端百分位(≤10 或 ≥90,且樣本 ≥60 天)的提示
-7. 印出觀察名單個股千張大戶佔比連續增/減達 3 週以上的提示
-8. 匯出 `data/chip_report_YYYYMMDD.xlsx`
-9. 匯出 `data/weekly_scan_YYYYMMDD.json`
-10. 寄出報表(Excel + JSON 附件)至 `.env` 裡設定的 `EMAIL_TO`
-
-`data/` 底下的輸出檔案(資料庫、Excel、JSON)不會進 git,每台機器/每次 clone 都是從零開始累積歷史。
-
-### PE 河流圖歷史回補(選用,建議跑一次)
-
-PE 河流圖統計靠每天累積的 PE 資料才有意義,剛裝好時樣本幾乎是 0。可以跑一次性回補腳本,把過去幾年的每日 PE 補進資料庫:
+Run these from the project root:
 
 ```bash
-python scripts/backfill_pe_history.py            # 回補近 3 年(預設)
-python scripts/backfill_pe_history.py --years 5  # 回補近 5 年
+python main.py            # today
+python main.py 20260713   # a specific date (YYYYMMDD)
 ```
 
-只需跑一次,之後 `main.py` 每天正常執行就會持續累積,不用重跑。
+"Today" is taken from your computer's clock. If your machine is not set to Taiwan time (UTC+8), pass the date explicitly.
 
-### 月營收歷史回補(選用,建議跑一次)
+Each run does the following:
 
-同理,「營收 YoY 連續成長/衰退月數」也要靠累積夠多個月的歷史才有意義(不足 6 個月時 JSON 會輸出 `null` + `streak_note`,見 [ARCHITECTURE.md](ARCHITECTURE.md#13-連續趨勢訊號的歷史不足防護),不會拿資料不足硬充有效訊號)。可以跑一次性回補腳本,從 MOPS 歷史彙總頁面把過去的月營收補進資料庫:
+1. Checks whether the date is a trading day
+2. Fetches every source and writes the results to `data/chip.db`, filling in recent gaps where needed
+3. Prints any signals found:
+   - proprietary dealers on the same side for every session shown (at least 5)
+   - VIX above 35
+   - revenue growing or shrinking year over year for 3 or more months
+   - P/E at or beyond the 10th or 90th percentile, with at least 60 samples
+   - large-holder share rising or falling for 3 or more weeks
+4. Writes the Excel and JSON reports
+5. Emails both files, if email is set up. A failed email only prints a warning
 
-```bash
-python scripts/backfill_revenue_history.py                 # 回補到 2024 年 1 月(預設)
-python scripts/backfill_revenue_history.py --start 202301  # 自訂回補起點(YYYYMM)
-```
+## Scheduling
 
-只需跑一次,之後 `main.py` 每天正常執行,新一期公告後會自動接著累積,不用重跑。
+The program does not schedule itself, so use your operating system's scheduler. Two runs work best, because some data is only published later that night or the next day. All times below are **Taiwan time (UTC+8)**.
 
-### 成交量口徑重算(僅從 v1.1.0 以前升級時需要)
+| Run | Time | Script | Result |
+| --- | --- | --- | --- |
+| Evening | 20:00 | `main.py` | Today's data, marked `draft` |
+| Morning | 08:30 | `scripts/run_morning.py` | Re-runs the previous trading day with the late data added, marked `final` |
 
-舊版的 `volume_yi_core` 漏扣盤中零股與鉅額組合交易。升級後跑一次,把既有歷史改成新口徑:
+The morning script finds the previous trading day by itself. On a Monday it picks the preceding Friday, not Sunday.
 
-```bash
-python scripts/backfill_volume_core.py
-```
+**Windows (Task Scheduler)**
 
-### 每日自動排程(選用)
-
-程式本身不會自己排程,要「每日自動抓取」需交給作業系統的排程工具,在收盤後執行。各資料源公布時間不同(個股三大法人約 16:00、融資融券/借券賣出約 21:00 後),建議排晚間 20:00:
+Run `python main.py` once by hand first. The batch files write their log to `data\run.log`, and the `data` folder is created by that first run. They also expect the virtual environment to be named `venv`.
 
 ```powershell
-# Windows(工作排程器),掛 run_daily.bat(輸出會附加到 data\run.log)
-schtasks /create /tn "StockChipTracker" /tr "d:\python\stock-chip-tracker\run_daily.bat" /sc daily /st 20:00
+schtasks /create /tn "StockChipTracker" /tr "C:\path\to\py-stock-weekly\run_daily.bat" /sc daily /st 20:00
+schtasks /create /tn "StockChipTrackerMorning" /tr "C:\path\to\py-stock-weekly\run_morning.bat" /sc daily /st 08:30
 ```
+
+**macOS / Linux (`crontab -e`)**
 
 ```bash
-# macOS / Linux(crontab -e,每個交易日 20:00 執行)
-0 20 * * 1-5 cd /path/to/py-stock-weekly && /usr/bin/python3 main.py
+0 20 * * 1-5 cd /path/to/py-stock-weekly && venv/bin/python main.py
+30 8 * * 1-5 cd /path/to/py-stock-weekly && venv/bin/python scripts/run_morning.py
 ```
 
-20:00 執行時融資融券/借券賣出通常還沒公布,當天會抓到 0 筆,這是正常的——下一次執行會自動補抓回來(見上方「功能」的自動補抓),搭配下面的早盤定稿排程,隔天早上的 JSON 就會是完整的。
+## Backfilling history
 
-**(建議)早盤定稿排程**:期貨未平倉(TAIFEX)、VIX(FRED)都是 T+1 公布,晚間執行時常常還抓不到當天資料,JSON 裡的 `revision` 會是 `"draft"`。融資融券/借券賣出也一樣晚間抓不到。建議在次日開盤前(08:30)另外排一個排程,重跑前一交易日的 JSON 補齊這些資料——不需要手動指定日期,`scripts/run_morning.py` 會自己用交易日曆算出「前一個交易日」(週一執行時會正確抓回上週五,不是週日):
+A new database is empty, so percentiles and streaks have nothing to compare against. These one-time scripts fill in the past. After that, daily runs keep the history growing.
 
-```powershell
-# Windows(工作排程器),掛 run_morning.bat
-schtasks /create /tn "StockChipTrackerMorning" /tr "d:\python\stock-chip-tracker\run_morning.bat" /sc daily /st 08:30
-```
+| Script | What it fills | Default range | Change the range |
+| --- | --- | --- | --- |
+| `python scripts/backfill_pe_history.py` | Daily P/E, for the percentile | Last 3 years | `--years 5` |
+| `python scripts/backfill_revenue_history.py` | Monthly revenue, for the streaks | Since January 2024 | `--start 202301` |
 
-```bash
-# macOS / Linux(crontab -e)
-30 8 * * 1-5 cd /path/to/py-stock-weekly && /usr/bin/python3 scripts/run_morning.py
-```
+The scripts pause 3 seconds between requests to be polite to the servers, so the P/E backfill takes a while: three years is roughly 780 weekdays, or about 40 minutes of pauses alone.
 
-`revision` 欄位不需要手動指定——`export_json.py` 會自動拿「執行當下的實際日期」跟這份報告的 `as_of` 比較,執行日晚於 `as_of` 就會自動標成 `"final"`,細節見 [ARCHITECTURE.md](ARCHITECTURE.md#12-雙排程晚間-draft早盤-finalrevision-不是手動旗標)。
+**Upgrading from v1.1.0 or earlier?** Run `python scripts/backfill_volume_core.py` once. Older versions did not exclude intraday odd-lot and basket block trades from `volume_yi_core`, and this script recalculates the stored values.
 
-### 查詢歷史資料
+## Output
 
-所有歷史資料都存在 `data/chip.db`,可直接用任何 SQLite 工具查詢,例如:
+Everything is written to `data/`, which is git-ignored.
 
-```bash
-python -c "
+| File | Contents |
+| --- | --- |
+| `chip.db` | SQLite database with the full history, one table per source |
+| `chip_report_YYYYMMDD.xlsx` | Every table as its own sheet, newest first |
+| `weekly_scan_YYYYMMDD.json` | The latest snapshot, for AI interpretation |
+| `run.log` | Output of the scheduled Windows runs |
+
+### JSON structure
+
+| Key | Contents |
+| --- | --- |
+| `as_of`, `revision`, `generated_at` | Report date, `draft` or `final`, and when it was produced |
+| `market_closed` | Whether the requested date was a market holiday |
+| `market_index`, `market_vix`, `market_margin` | Market-wide figures |
+| `institutional_5d`, `dealer_self_streak` | Institutional flows for the last 5 sessions, and the dealer streak |
+| `foreign_futures_oi` | Futures open interest by contract and institution type |
+| `ir_conferences_upcoming` | Announced investor conferences for watchlist stocks |
+| `watchlist[]` | Per-stock flows, margin, short sales, prices, valuation, revenue, and financials |
+| `data_quality` | `verified`, `stale`, `unavailable`, and `inconsistent` lists |
+
+Sources publish at different times, so most blocks carry their own date. **Read `data_quality` before relying on any number.**
+
+### Querying the database
+
+Any SQLite tool works. For example, in a Python shell started from the project root:
+
+```python
 import sqlite3
-conn = sqlite3.connect('data/chip.db')
-for row in conn.execute('SELECT * FROM stock_chip ORDER BY trade_date DESC LIMIT 10'):
+
+conn = sqlite3.connect("data/chip.db")
+for row in conn.execute("SELECT * FROM stock_chip ORDER BY trade_date DESC LIMIT 10"):
     print(row)
-"
 ```
 
-## 資料來源一覽
+## Data sources
 
-完整說明(每個來源的更新頻率、限制、怪癖)見 [ARCHITECTURE.md](ARCHITECTURE.md#資料來源)。
-
-| 資料 | 頻率 | 來源 |
+| Data | Frequency | Source |
 | --- | --- | --- |
-| 大盤指數、三大法人、融資融券、期貨未平倉 | 逐日 | TWSE / TAIFEX |
-| 個股三大法人、融資融券、借券賣出、價格結構、收盤價/PE | 逐日 | TWSE |
-| 月營收、財報(損益表/資產負債表) | 逐月/逐季 | TWSE OpenAPI |
-| 集保股權分散表(千張大戶佔比) | 逐週 | TDCC OpenData |
-| VIX 恐慌指數 | 逐日(需 API Key) | FRED |
-| 法人說明會(法說會)日期 | 依公告 | MOPS |
+| Market index, institutional flows, margin balances | Daily | TWSE |
+| Futures open interest | Daily, published the next day | TAIFEX |
+| Per-stock flows, margin, securities-lending short sales, prices, P/E, P/B | Daily | TWSE |
+| Monthly revenue, income statement, balance sheet | Monthly / quarterly | TWSE OpenAPI |
+| Shareholder distribution | Weekly | TDCC OpenData |
+| VIX index | Daily, API key required | FRED |
+| Investor conference dates | As announced | MOPS |
 
-## 設定
+[ARCHITECTURE.md](ARCHITECTURE.md) (Traditional Chinese) covers the exact endpoints, their quirks, and the reasoning behind the design.
 
-**觀察名單**:編輯 `watchlist.py`(建立方式見上方「安裝」),格式是 `{股票代號: 名稱}`,個股相關 provider 只抓這裡列出的標的。每個使用者可以有自己的名單,不會互相覆蓋或進版控。
+## Configuration
 
-其餘設定編輯 `config.py`:
+| Where | Setting | Meaning |
+| --- | --- | --- |
+| `watchlist.py` | `WATCHLIST` | Stocks to track |
+| `config.py` | `DB_PATH`, `EXCEL_PATH`, `JSON_PATH` | Output locations. The date is added to the Excel and JSON file names |
+| `config.py` | `SLEEP_SEC` | Seconds to wait between API requests. Please keep this reasonable |
+| `.env` | Email and FRED settings | See [Set up email and VIX](#set-up-email-and-vix-optional) |
 
-- `DB_PATH` / `EXCEL_PATH` / `JSON_PATH`:輸出檔案路徑
-- `SLEEP_SEC`:每個 provider 抓取後的間隔秒數,避免對 API 過於頻繁請求
+## Extending
 
-收件地址 `EMAIL_TO` 與 `FRED_API_KEY` 放在 `.env`(見上方「安裝」),不放進 `config.py`,避免個人信箱與金鑰進版控。
+Each data source is one file in `providers/`. To add another, create a `DataProvider` subclass there. It is discovered automatically, and the table, upserts, and Excel sheet follow from its schema:
+
+```python
+# providers/example.py
+from core.base import DataProvider
+
+
+class ExampleProvider(DataProvider):
+    name = "example_table"      # SQLite table name
+    pk = ["trade_date"]         # primary key, used for upserts
+    schema = {
+        "trade_date": "TEXT",
+        "some_value": "REAL",
+    }
+
+    def fetch(self, date_str):
+        # Call the external API and return a list of dicts, or [] if there is no data
+        return [{"trade_date": date_str, "some_value": 123.4}]
+```
+
+To include the new data in the JSON report as well, add it to `core/export_json.py`.
+
+```text
+main.py          Entry point: fetch, store, analyze, export, email
+config.py        Paths and shared settings
+core/            Storage, trading calendar, signals, Excel/JSON export, email
+providers/       One file per data source
+scripts/         Morning re-run and one-time backfills
+```
+
+## Terminology
+
+| Term | Chinese | Meaning |
+| --- | --- | --- |
+| Lot | 張 | 1,000 shares, the standard trading unit in Taiwan |
+| `yi` | 億 | 100 million. Fields ending in `_yi` are in units of NT$100 million |
+| Institutional investors | 三大法人 | Foreign investors, investment trusts (local funds), and dealers (brokerages) |
+| Dealer, proprietary | 自營商自行買賣 | A brokerage trading for its own account, as opposed to hedging |
+| Margin balance | 融資餘額 | Shares bought with borrowed money and not yet repaid. Mostly retail investors |
+| Short balance | 融券餘額 | Shares sold short through a margin account |
+| Securities-lending short sales | 借券賣出 | Short sales of borrowed shares. Mostly institutions |
+| Large holders | 千張大戶 | Accounts holding more than 1,000 lots (over 1,000,000 shares) |
+
+## Disclaimer
+
+This project is for information and research only. It is not investment advice. Data may be delayed, incomplete, or wrong, so check the official sources before making any decision.
+
+This project is not affiliated with or endorsed by TWSE, TAIFEX, TDCC, MOPS, or FRED.
+
+## License
+
+The source code is released under the [MIT License](LICENSE).
+
+The license covers the code only. Market data belongs to its providers and is subject to their own terms of use.
