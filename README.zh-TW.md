@@ -1,4 +1,4 @@
-# py-stock-weekly
+# taiwan-stock-flow
 
 [English](README.md) | **繁體中文**
 
@@ -24,8 +24,8 @@
 ## 安裝
 
 ```bash
-git clone https://github.com/ohpargsohp/py-stock-weekly.git
-cd py-stock-weekly
+git clone https://github.com/ohpargsohp/taiwan-stock-flow.git
+cd taiwan-stock-flow
 
 python -m venv venv
 venv\Scripts\activate        # Windows
@@ -118,12 +118,12 @@ Windows 請先手動執行一次 `python main.py`:bat 會把輸出寫到 `data\r
 
 ```powershell
 # Windows(工作排程器),掛 run_daily.bat(輸出會附加到 data\run.log)
-schtasks /create /tn "StockChipTracker" /tr "C:\path\to\py-stock-weekly\run_daily.bat" /sc daily /st 20:00
+schtasks /create /tn "StockChipTracker" /tr "C:\path\to\taiwan-stock-flow\run_daily.bat" /sc daily /st 20:00
 ```
 
 ```bash
 # macOS / Linux(crontab -e,週一到週五 20:00 執行)
-0 20 * * 1-5 cd /path/to/py-stock-weekly && venv/bin/python main.py
+0 20 * * 1-5 cd /path/to/taiwan-stock-flow && venv/bin/python main.py
 ```
 
 20:00 執行時融資融券/借券賣出通常還沒公布,當天會抓到 0 筆,這是正常的——下一次執行會自動補抓回來(見上方「功能」的自動補抓),搭配下面的早盤定稿排程,隔天早上的 JSON 就會是完整的。
@@ -132,12 +132,12 @@ schtasks /create /tn "StockChipTracker" /tr "C:\path\to\py-stock-weekly\run_dail
 
 ```powershell
 # Windows(工作排程器),掛 run_morning.bat
-schtasks /create /tn "StockChipTrackerMorning" /tr "C:\path\to\py-stock-weekly\run_morning.bat" /sc daily /st 08:30
+schtasks /create /tn "StockChipTrackerMorning" /tr "C:\path\to\taiwan-stock-flow\run_morning.bat" /sc daily /st 08:30
 ```
 
 ```bash
 # macOS / Linux(crontab -e)
-30 8 * * 1-5 cd /path/to/py-stock-weekly && venv/bin/python scripts/run_morning.py
+30 8 * * 1-5 cd /path/to/taiwan-stock-flow && venv/bin/python scripts/run_morning.py
 ```
 
 `revision` 欄位不需要手動指定——`export_json.py` 會自動拿「執行當下的實際日期」跟這份報告的 `as_of` 比較,執行日晚於 `as_of` 就會自動標成 `"final"`,細節見 [ARCHITECTURE.md](ARCHITECTURE.md#12-雙排程晚間-draft早盤-finalrevision-不是手動旗標)。

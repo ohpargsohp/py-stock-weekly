@@ -1,6 +1,6 @@
 # 架構與設計原理
 
-補充 [py-stock-weekly](README.zh-TW.md) 內部的設計邏輯、各資料源的細節限制,以及如何擴充新資料源。基本安裝與使用方式請見 [README.zh-TW.md](README.zh-TW.md)(English: [README.md](README.md))。
+補充 [taiwan-stock-flow](README.zh-TW.md) 內部的設計邏輯、各資料源的細節限制,以及如何擴充新資料源。基本安裝與使用方式請見 [README.zh-TW.md](README.zh-TW.md)(English: [README.md](README.md))。
 
 ## 目錄
 

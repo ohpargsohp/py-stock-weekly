@@ -1,4 +1,4 @@
-# py-stock-weekly
+# taiwan-stock-flow
 
 **English** | [繁體中文](README.zh-TW.md)
 
@@ -67,8 +67,8 @@ The revenue and large-holder streaks return `null` with a reason until 6 periods
 Requires **Python 3.10 or later**.
 
 ```bash
-git clone https://github.com/ohpargsohp/py-stock-weekly.git
-cd py-stock-weekly
+git clone https://github.com/ohpargsohp/taiwan-stock-flow.git
+cd taiwan-stock-flow
 
 python -m venv venv
 venv\Scripts\activate        # Windows
@@ -166,15 +166,15 @@ The morning script finds the previous trading day by itself. On a Monday it pick
 Run `python main.py` once by hand first. The batch files write their log to `data\run.log`, and the `data` folder is created by that first run. They also expect the virtual environment to be named `venv`.
 
 ```powershell
-schtasks /create /tn "StockChipTracker" /tr "C:\path\to\py-stock-weekly\run_daily.bat" /sc daily /st 20:00
-schtasks /create /tn "StockChipTrackerMorning" /tr "C:\path\to\py-stock-weekly\run_morning.bat" /sc daily /st 08:30
+schtasks /create /tn "StockChipTracker" /tr "C:\path\to\taiwan-stock-flow\run_daily.bat" /sc daily /st 20:00
+schtasks /create /tn "StockChipTrackerMorning" /tr "C:\path\to\taiwan-stock-flow\run_morning.bat" /sc daily /st 08:30
 ```
 
 **macOS / Linux (`crontab -e`)**
 
 ```bash
-0 20 * * 1-5 cd /path/to/py-stock-weekly && venv/bin/python main.py
-30 8 * * 1-5 cd /path/to/py-stock-weekly && venv/bin/python scripts/run_morning.py
+0 20 * * 1-5 cd /path/to/taiwan-stock-flow && venv/bin/python main.py
+30 8 * * 1-5 cd /path/to/taiwan-stock-flow && venv/bin/python scripts/run_morning.py
 ```
 
 ## Backfilling history
